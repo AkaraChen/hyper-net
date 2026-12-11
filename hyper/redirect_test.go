@@ -15,12 +15,14 @@ func TestRedirect(t *testing.T) {
 	tc := NewHyperTest(server)
 	req := httptest.NewRequest(http.MethodGet, "/redirect", nil)
 	res := tc.Test(req)
+	resp := res.Result()
+	defer resp.Body.Close()
 
-	if res.Code != http.StatusFound {
-		t.Errorf("expected status code %d, got %d", http.StatusFound, res.Code)
+	if resp.StatusCode != http.StatusFound {
+		t.Errorf("expected status code %d, got %d", http.StatusFound, resp.StatusCode)
 	}
 
-	location := res.Header().Get("Location")
+	location := resp.Header.Get("Location")
 	if location != "/target" {
 		t.Errorf("expected Location header to be '/target', got %q", location)
 	}
@@ -32,12 +34,14 @@ func TestRedirect(t *testing.T) {
 
 	req = httptest.NewRequest(http.MethodGet, "/permanent-redirect", nil)
 	res = tc.Test(req)
+	permResp := res.Result()
+	defer permResp.Body.Close()
 
-	if res.Code != http.StatusMovedPermanently {
-		t.Errorf("expected status code %d, got %d", http.StatusMovedPermanently, res.Code)
+	if permResp.StatusCode != http.StatusMovedPermanently {
+		t.Errorf("expected status code %d, got %d", http.StatusMovedPermanently, permResp.StatusCode)
 	}
 
-	location = res.Header().Get("Location")
+	location = permResp.Header.Get("Location")
 	if location != "/permanent-target" {
 		t.Errorf("expected Location header to be '/permanent-target', got %q", location)
 	}

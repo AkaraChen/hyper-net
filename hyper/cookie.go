@@ -15,14 +15,17 @@ type CookieOptions struct {
 }
 
 func (c *Context) SetCookie(name, value string, options *CookieOptions) {
-	http.SetCookie(c.Writer, &http.Cookie{
-		Name:     name,
-		Value:    value,
-		Path:     options.Path,
-		Domain:   options.Domain,
-		Expires:  options.Expires,
-		Secure:   options.Secure,
-		HttpOnly: options.HttpOnly,
-		SameSite: options.SameSite,
-	})
+	cookie := &http.Cookie{
+		Name:  name,
+		Value: value,
+	}
+	if options != nil {
+		cookie.Path = options.Path
+		cookie.Domain = options.Domain
+		cookie.Expires = options.Expires
+		cookie.Secure = options.Secure
+		cookie.HttpOnly = options.HttpOnly
+		cookie.SameSite = options.SameSite
+	}
+	http.SetCookie(c.Writer, cookie)
 }

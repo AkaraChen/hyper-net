@@ -30,7 +30,9 @@ func TestSetCookie(t *testing.T) {
 		t.Errorf("expected status code %d, got %d", http.StatusOK, res.Code)
 	}
 
-	cookies := res.Result().Cookies()
+	resp := res.Result()
+	defer resp.Body.Close()
+	cookies := resp.Cookies()
 	if len(cookies) != 1 {
 		t.Fatalf("expected 1 cookie, got %d", len(cookies))
 	}
@@ -56,5 +58,31 @@ func TestSetCookie(t *testing.T) {
 	}
 	if cookie.SameSite != http.SameSiteStrictMode {
 		t.Errorf("expected SameSite to be Strict, got %v", cookie.SameSite)
+	}
+}
+
+func TestSetCookieNilOptions(t *testing.T) {
+	server := New(HyperOption{})
+	server.Get("/set-cookie-nil", func(c *Context) {
+		c.SetCookie("simple_cookie", "simple_value", nil)
+		c.Text([]byte("ok"))
+	})
+
+	tc := NewHyperTest(server)
+	req := httptest.NewRequest(http.MethodGet, "/set-cookie-nil", nil)
+	res := tc.Test(req)
+
+	if res.Code != http.StatusOK {
+		t.Fatalf("expected status code %d, got %d", http.StatusOK, res.Code)
+	}
+
+	resp := res.Result()
+	defer resp.Body.Close()
+	cookies := resp.Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("expected 1 cookie, got %d", len(cookies))
+	}
+	if cookies[0].Name != "simple_cookie" || cookies[0].Value != "simple_value" {
+		t.Fatalf("unexpected cookie: %+v", cookies[0])
 	}
 }
