@@ -21,6 +21,8 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/log/global"
+	"go.opentelemetry.io/otel/metric"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -355,6 +357,7 @@ func (h *Hyper) initOTel(ctx context.Context, opt *OTelOption, openAPIOpt *OpenA
 	metricOpts := []sdkmetric.Option{
 		sdkmetric.WithResource(res),
 	}
+	var metricsExporting bool
 	if metricsEndpoint != "" {
 		metricExp, err := otlpmetrichttp.New(
 			ctx,
@@ -372,6 +375,7 @@ func (h *Hyper) initOTel(ctx context.Context, opt *OTelOption, openAPIOpt *OpenA
 					sdkmetric.WithTimeout(exportTimeout),
 				),
 			))
+			metricsExporting = true
 			exporting = true
 		}
 	}
@@ -438,14 +442,25 @@ func (h *Hyper) initOTel(ctx context.Context, opt *OTelOption, openAPIOpt *OpenA
 	h.otelLogger = logger
 	h.prevSlog = prev
 
+	var otelHTTPMP metric.MeterProvider = mp
+	if !metricsExporting {
+		otelHTTPMP = metricnoop.NewMeterProvider()
+	}
+	h.otelMetrics = metricsExporting
+
 	h.httpHandler = otelhttp.NewHandler(
 		http.HandlerFunc(h.serveCore),
 		serviceName,
 		otelhttp.WithTracerProvider(tp),
-		otelhttp.WithMeterProvider(mp),
+		otelhttp.WithMeterProvider(otelHTTPMP),
 		otelhttp.WithPropagators(Propagator),
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 			if r != nil && r.Pattern != "" {
+				if len(r.Pattern) > len(r.Method) &&
+					r.Pattern[len(r.Method)] == ' ' &&
+					strings.HasPrefix(r.Pattern, r.Method) {
+					return r.Pattern
+				}
 				return r.Method + " " + r.Pattern
 			}
 			if r != nil {

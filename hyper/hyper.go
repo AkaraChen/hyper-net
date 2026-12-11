@@ -87,6 +87,7 @@ type Hyper struct {
 	telemetry    *Telemetry
 	otelLogger   *slog.Logger
 	prevSlog     *slog.Logger
+	otelMetrics  bool
 	shutdownOnce sync.Once
 }
 
@@ -106,10 +107,24 @@ func New(opts HyperOption) *Hyper {
 
 	dispatch := func(c *Context) {
 		if c.Context != nil && c.Req != nil && c.Context != c.Req.Context() {
-			c.Req = c.Req.WithContext(c.Context)
+			needReqSync := true
+			if c.envActive && c.Context == &c.envCtx {
+				if matched, _ := h.Mux.Handler(c.Req); matched != nil {
+					if _, isHyper := matched.(hyperMuxHandler); isHyper {
+						needReqSync = false
+					}
+				}
+			}
+			if needReqSync {
+				c.Req = c.Req.WithContext(c.Context)
+			}
 		}
 		req := c.Req
 		w := c.Writer
+		if rw, ok := w.(*responseWriter); ok && !rw.trackRoute {
+			h.Mux.ServeHTTP(w, req)
+			return
+		}
 		defer func() {
 			if req != nil && req.Pattern != "" {
 				if route := h.routeFromPattern(req.Pattern); route != "" {
@@ -177,32 +192,69 @@ func (h *Hyper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hyper) serveCore(w http.ResponseWriter, r *http.Request) {
-	rw, ownRW := acquireOrReuseResponseWriter(w)
-	if ownRW {
-		defer releaseResponseWriter(rw)
+	rw, ok := w.(*responseWriter)
+	if !ok {
+		rw = findResponseWriter(w)
+	}
+	if rw == nil {
+		rw = acquireResponseWriter(w)
+		if h.handler == nil {
+			defer releaseResponseWriter(rw)
+			h.Mux.ServeHTTP(rw, r)
+			return
+		}
+		rw.trackRoute = h.httpHandler != nil
+		rw.recoverActive = true
+		c := &rw.inlineCtx
+		c.reset(rw, r)
+		rw.ctx = c
+		defer func() {
+			rw.recoverActive = false
+			if rec := recover(); rec != nil {
+				logPanicRecovered(h.Logger(), contextOrBackground(c), rec, r)
+				if !rw.written {
+					http.Error(rw, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+				}
+			}
+			if h.httpHandler != nil && r != nil {
+				if rw.route != "" {
+					if len(r.Pattern) != len(r.Method)+1+len(rw.route) ||
+						r.Pattern[len(r.Method)] != ' ' ||
+						!strings.HasPrefix(r.Pattern, r.Method) ||
+						!strings.HasSuffix(r.Pattern, rw.route) {
+						r.Pattern = rw.route
+					}
+					span := trace.SpanFromContext(r.Context())
+					if span.IsRecording() {
+						attr := semconv.HTTPRoute(rw.route)
+						span.SetAttributes(attr)
+						if h.otelMetrics {
+							if labeler, ok := otelhttp.LabelerFromContext(r.Context()); ok {
+								labeler.Add(attr)
+							}
+						}
+					} else if h.otelMetrics {
+						if labeler, ok := otelhttp.LabelerFromContext(r.Context()); ok {
+							labeler.Add(semconv.HTTPRoute(rw.route))
+						}
+					}
+				} else {
+					r.Pattern = ""
+				}
+			}
+			c.clear()
+			releaseResponseWriter(rw)
+		}()
+		h.handler(c)
+		return
 	}
 
 	if h.handler == nil {
 		h.Mux.ServeHTTP(rw, r)
 		return
 	}
-
-	if ownRW && h.httpHandler != nil && r != nil {
-		defer func() {
-			if rw.route != "" {
-				r.Pattern = rw.route
-				attr := semconv.HTTPRoute(rw.route)
-				if span := trace.SpanFromContext(r.Context()); span.SpanContext().IsValid() {
-					span.SetName(r.Method + " " + rw.route)
-					span.SetAttributes(attr)
-				}
-				if labeler, ok := otelhttp.LabelerFromContext(r.Context()); ok {
-					labeler.Add(attr)
-				}
-			} else {
-				r.Pattern = ""
-			}
-		}()
+	if h.httpHandler != nil {
+		rw.trackRoute = true
 	}
 
 	var c *Context
@@ -221,11 +273,12 @@ func (h *Hyper) serveCore(w http.ResponseWriter, r *http.Request) {
 			c.Context = prevCtx
 		}()
 	} else {
-		c = acquireContext(rw, r)
+		c = &rw.inlineCtx
+		c.reset(rw, r)
 		rw.ctx = c
 		defer func() {
 			rw.ctx = nil
-			releaseContext(c)
+			c.clear()
 		}()
 	}
 
@@ -263,9 +316,16 @@ func (h *Hyper) Mount(sub *Hyper) {
 		target = http.StripPrefix(h.Group, target)
 	}
 	for _, method := range methods {
+		if method == http.MethodHead {
+			// In net/http.ServeMux, "GET <pattern>" already matches HEAD requests;
+			// registering a separate "HEAD <pattern>" would conflict with flattened
+			// "GET <subroute>" patterns (which match both GET and HEAD).
+			continue
+		}
 		h.Mux.Handle(fmt.Sprintf("%s %s", method, pattern), target)
 	}
 
+	h.flattenSubtreeRoutes(sub)
 	h.syncMountedOpenAPI(sub)
 }
 
