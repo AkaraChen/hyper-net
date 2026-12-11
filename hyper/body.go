@@ -2,6 +2,7 @@ package hyper
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 )
 
@@ -16,8 +17,10 @@ func (b *Body) Json(data interface{}) error {
 }
 
 func (b *Body) Text() (string, error) {
-	var data []byte
-	_, err := b.res.Write(data)
+	if b.req == nil || b.req.Body == nil {
+		return "", nil
+	}
+	data, err := io.ReadAll(b.req.Body)
 	if err != nil {
 		return "", err
 	}

@@ -1,17 +1,26 @@
 package hyper
 
-import "strings"
+import (
+	"net"
+	"strings"
+)
 
 func (c *Context) IP() []string {
 	var ips []string
-	remoteAddr := strings.Split(c.Req.RemoteAddr, ":")
-	if len(remoteAddr) == 2 {
-		ips = append(ips, strings.TrimSpace(remoteAddr[0]))
+	if addr := strings.TrimSpace(c.Req.RemoteAddr); addr != "" {
+		if host, _, err := net.SplitHostPort(addr); err == nil {
+			if host = strings.TrimSpace(host); host != "" {
+				ips = append(ips, host)
+			}
+		} else if host = strings.TrimSpace(strings.Trim(addr, "[]")); host != "" {
+			ips = append(ips, host)
+		}
 	}
-	if len(c.Req.Header.Get("X-Forwarded-For")) > 0 {
-		xForwardedFor := strings.Split(c.Req.Header.Get("X-Forwarded-For"), ",")
-		for _, ip := range xForwardedFor {
-			ips = append(ips, strings.TrimSpace(ip))
+	if xff := c.Req.Header.Get(HeaderXForwardedFor); xff != "" {
+		for _, ip := range strings.Split(xff, ",") {
+			if trimmed := strings.TrimSpace(ip); trimmed != "" {
+				ips = append(ips, trimmed)
+			}
 		}
 	}
 	return ips
