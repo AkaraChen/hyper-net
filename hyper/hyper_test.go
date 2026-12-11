@@ -3,10 +3,12 @@ package hyper
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 )
 
 func TestNew(t *testing.T) {
@@ -90,7 +92,7 @@ func TestMountMiddlewareAndContextPropagation(t *testing.T) {
 	const subKey ctxKey = "sub_key"
 
 	traceMW := func(name string) MiddlewareFunc {
-		return func(next handlerFunc) handlerFunc {
+		return func(next HandlerFunc) HandlerFunc {
 			return func(c *Context) {
 				c.Header.Append("X-Order", name+"-before")
 				next(c)
@@ -105,16 +107,17 @@ func TestMountMiddlewareAndContextPropagation(t *testing.T) {
 			traceMW("root"),
 		},
 	})
+	defer root.Shutdown(context.Background())
 
 	root.Get("/", func(c *Context) {
-		env, _ := c.Context.Value("environment").(string)
+		env := EnvironmentFromContext(c)
 		c.JSON(map[string]string{"root_env": env})
 	})
 
 	v1 := New(HyperOption{
 		Group: "/v1",
 		Middlewares: []Middleware{
-			MiddlewareFunc(func(next handlerFunc) handlerFunc {
+			MiddlewareFunc(func(next HandlerFunc) HandlerFunc {
 				return func(c *Context) {
 					c.Context = context.WithValue(c.Context, subKey, "from-v1")
 					next(c)
@@ -125,7 +128,7 @@ func TestMountMiddlewareAndContextPropagation(t *testing.T) {
 	})
 
 	v1.Get("/hello/{name}", func(c *Context) {
-		env, _ := c.Context.Value("environment").(string)
+		env := EnvironmentFromContext(c)
 		subVal, _ := c.Context.Value(subKey).(string)
 		c.JSON(map[string]string{
 			"name": c.PathValue("name"),
@@ -135,7 +138,7 @@ func TestMountMiddlewareAndContextPropagation(t *testing.T) {
 	}, traceMW("route"))
 
 	v1.Get("/stdlib", HTTPHandlerIntoHyper(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		env, _ := r.Context().Value("environment").(string)
+		env := EnvironmentFromContext(r.Context())
 		subVal, _ := r.Context().Value(subKey).(string)
 		w.Write([]byte(env + ":" + subVal))
 	})))
@@ -212,4 +215,55 @@ func TestMountMiddlewareAndContextPropagation(t *testing.T) {
 			t.Fatalf("expected order %q, got %q", wantOrder, gotOrder)
 		}
 	})
+}
+
+func TestStartContextGracefulShutdown(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to reserve ephemeral port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	server := New(HyperOption{
+		OTel: &OTelOption{Disabled: true},
+	})
+	server.Get("/ping", func(c *Context) {
+		c.Text([]byte("pong"))
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- server.StartContext(ctx, addr)
+	}()
+
+	var resp *http.Response
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err = http.Get("http://" + addr + "/ping")
+		if err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("server failed to accept HTTP request on %s: %v", addr, err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("expected clean shutdown error=nil, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for StartContext shutdown")
+	}
 }

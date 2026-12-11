@@ -1,15 +1,88 @@
 package hyper
 
-import "net/http"
+import (
+	"net/http"
+	"sync"
+)
 
 type responseWriter struct {
 	http.ResponseWriter
-	status  int
-	written bool
+	status        int
+	written       bool
+	ctx           *Context
+	route         string
+	recoverActive bool
+}
+
+var responseWriterPool = sync.Pool{
+	New: func() any {
+		return &responseWriter{}
+	},
+}
+
+func acquireResponseWriter(w http.ResponseWriter) *responseWriter {
+	rw := responseWriterPool.Get().(*responseWriter)
+	rw.ResponseWriter = w
+	rw.status = http.StatusOK
+	rw.written = false
+	rw.ctx = nil
+	rw.route = ""
+	rw.recoverActive = false
+	return rw
+}
+
+func releaseResponseWriter(rw *responseWriter) {
+	if rw == nil {
+		return
+	}
+	rw.ResponseWriter = nil
+	rw.status = 0
+	rw.written = false
+	rw.ctx = nil
+	rw.route = ""
+	rw.recoverActive = false
+	responseWriterPool.Put(rw)
+}
+
+func findResponseWriter(w http.ResponseWriter) *responseWriter {
+	for w != nil {
+		if rw, ok := w.(*responseWriter); ok {
+			return rw
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return nil
+		}
+		w = u.Unwrap()
+	}
+	return nil
+}
+
+func setRouteOnResponseWriters(w http.ResponseWriter, route string) {
+	if route == "" {
+		return
+	}
+	for w != nil {
+		if rw, ok := w.(*responseWriter); ok && rw.route == "" {
+			rw.route = route
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return
+		}
+		w = u.Unwrap()
+	}
+}
+
+func acquireOrReuseResponseWriter(w http.ResponseWriter) (*responseWriter, bool) {
+	if rw := findResponseWriter(w); rw != nil {
+		return rw, false
+	}
+	return acquireResponseWriter(w), true
 }
 
 func wrapResponseWriter(w http.ResponseWriter) *responseWriter {
-	if rw, ok := w.(*responseWriter); ok {
+	if rw := findResponseWriter(w); rw != nil {
 		return rw
 	}
 	return &responseWriter{

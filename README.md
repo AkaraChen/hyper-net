@@ -5,12 +5,18 @@ Just a lightweight Go HTTP framework built on top of `net/http`.
 ## Features
 
 1. Based on [net/http](https://pkg.go.dev/net/http) (Go 1.22+ `ServeMux` routing)
-2. Easy to use `Context` helpers (JSON, text, body, cookies, headers, downloads, redirects, client IPs)
-3. Onion-architecture middlewares & sub-group mounting (`Mount`)
-4. Standard `http.Handler` interoperability via `hyper.HTTPHandlerIntoHyper`
+2. Low-allocation pooled `Context` helpers (JSON, text, body, lazy `Query()` / `Cookies()`, headers, downloads, redirects, client IPs)
+3. Onion-architecture middlewares (`hyper.HandlerFunc`, `hyper.Middleware`, `hyper.HTTPMiddleware`) & sub-group mounting (`Mount`)
+4. Standard `http.Handler` interoperability via `hyper.HTTPHandlerIntoHyper` and `hyper.HTTPMiddleware`
 5. Built-in OpenAPI 3.1 & interactive docs via [Huma v2](https://huma.rocks/) (`/docs`, `/openapi.json`)
-6. Environment-driven OpenTelemetry log export via `log/slog` (`otelslog` + `autoexport`)
-7. Graceful shutdown with automatic telemetry flush
+6. Full OpenTelemetry three-pillar instrumentation (Traces + Metrics + Logs over OTLP/HTTP, W3C `Propagator`, `otelhttp` with low-cardinality `http.route`)
+7. Standard-library graceful shutdown (`Start` / `StartContext`) with automatic telemetry flush
+
+## Install
+
+```bash
+go get github.com/AkaraChen/hyper-net
+```
 
 ## OpenAPI & Docs (`/docs`, `/openapi.json`)
 
@@ -35,18 +41,29 @@ server := hyper.New(hyper.HyperOption{
 
 Register strongly-typed endpoints with `hyper.Get`, `hyper.Post`, `hyper.Put`, `hyper.Patch`, `hyper.Delete`, `hyper.Head`, or `hyper.Register` (or access `server.API()` directly) for automatic request/response schema generation and validation. Classic routes registered with `server.Get`/`Post`/... and mounted sub-groups (`server.Mount(v1)`) are also automatically included in `/openapi.json`.
 
-## Environment-Driven OpenTelemetry Logging
+## OpenTelemetry Three Pillars & `otelhttp`
 
-`hyper` uses Go's standard `log/slog` for framework request/panic logs (`hyper.Logger`) and application logs (`slog.InfoContext(c, ...)`).
+Root `hyper.New(...)` configures OpenTelemetry Traces, Metrics, and Logs, installs W3C `hyper.Propagator` (`TraceContext` + `Baggage`), and wraps the root HTTP handler once with `otelhttp` (recording low-cardinality `http.route` on both spans and HTTP server metrics while leaving unmatched 404 paths unattributed).
 
-By default (when no OTel logging env vars are configured), logs stay local with zero external network calls. When any standard OpenTelemetry logging environment variable is configured (and `OTEL_SDK_DISABLED` is not `"true"` and `OTEL_LOGS_EXPORTER` is not `"none"`), `hyper.New` automatically configures an OTel `LoggerProvider`, bridges `slog.Default()` via `otelslog`, and flushes/shuts down cleanly in `Start` or `Hyper.Shutdown(ctx)`:
+- **Zero-network local mode (default)**: when no OTLP endpoint is configured, `hyper` initializes local providers so inbound W3C `traceparent` headers are extracted (or new `trace_id`/`span_id` generated) and injected into `slog` records without making any network requests.
+- **OTLP/HTTP export**: configure `HyperOption.OTel.Endpoint` or `OTEL_EXPORTER_OTLP_ENDPOINT` (plus signal overrides `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_ENDPOINT` and `OTEL_{TRACES,METRICS,LOGS}_EXPORTER=none`). Non-blocking batch processors with retries disabled and rate-limited error handling prevent collector outages from stalling requests.
+- **Disable completely**: set `HyperOption.OTel.Disabled = true` or `OTEL_SDK_DISABLED=true`.
 
-- `OTEL_EXPORTER_OTLP_ENDPOINT` (e.g. `http://localhost:4318`)
-- `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (e.g. `http://localhost:4318/v1/logs`)
-- `OTEL_EXPORTER_OTLP_PROTOCOL` (`http/protobuf` or `grpc`)
-- `OTEL_LOGS_EXPORTER` (`otlp`, `console`, `none`)
-- `OTEL_SERVICE_NAME` (e.g. `hyper-net`)
-- `OTEL_SDK_DISABLED` (`true` to disable OTel export)
+```go
+server := hyper.New(hyper.HyperOption{
+	Middlewares: []hyper.Middleware{
+		hyper.NewLogger(nil),
+		hyper.NewEnvironmentContextMiddleware("prod"),
+	},
+	OTel: &hyper.OTelOption{
+		ServiceName:    "my-service",
+		ServiceVersion: "1.0.0",
+		Endpoint:       "http://localhost:4318",
+	},
+})
+```
+
+Access telemetry handles via `server.Telemetry()` and `server.Logger()`, read the typed environment value with `hyper.EnvironmentFromContext(c)`, and shut down gracefully with `server.Start(":8080")` or `server.StartContext(ctx, ":8080")` / `server.Shutdown(ctx)`.
 
 ## TODO
 
@@ -54,12 +71,11 @@ By default (when no OTel logging env vars are configured), logs stay local with 
 - [x] Group
 - [x] Status
 - [x] IP (X-Forwarded-For & IPv6)
-- [x] Query
+- [x] Lazy Query & Cookies
 - [x] Redirect
-- [x] Cookie
 - [x] FormValue/FormFile
 - [x] Download
-- [x] Middleware
+- [x] Exported `HandlerFunc` & `HTTPMiddleware`
 - [x] Support `http.Handler`
 - [x] OpenAPI (`/docs`, `/openapi.json`)
-- [x] OpenTelemetry `slog` auto-export
+- [x] OpenTelemetry Traces, Metrics & Logs (`otelhttp` + OTLP/HTTP)
