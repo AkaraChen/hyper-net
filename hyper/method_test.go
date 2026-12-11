@@ -56,7 +56,7 @@ func TestAllMethods(t *testing.T) {
 }
 
 func TestMethodLocalMiddlewares(t *testing.T) {
-	mw := MiddlewareFunc(func(next handlerFunc) handlerFunc {
+	mw := MiddlewareFunc(func(next HandlerFunc) HandlerFunc {
 		return func(c *Context) {
 			c.Header.Append("X-Trace", "local")
 			next(c)
@@ -210,20 +210,20 @@ func TestMethodConcurrencyRace(t *testing.T) {
 	// Deliberately provide spare slice capacity on globalMiddlewares to ensure
 	// concurrent requests never mutate or share backing arrays.
 	globalMiddlewares := make([]Middleware, 1, 8)
-	globalMiddlewares[0] = MiddlewareFunc(func(next handlerFunc) handlerFunc {
+	globalMiddlewares[0] = MiddlewareFunc(func(next HandlerFunc) HandlerFunc {
 		return func(c *Context) {
 			c.Header.Append("X-MW", "global")
 			next(c)
 		}
 	})
 
-	routeA := MiddlewareFunc(func(next handlerFunc) handlerFunc {
+	routeA := MiddlewareFunc(func(next HandlerFunc) HandlerFunc {
 		return func(c *Context) {
 			c.Header.Append("X-MW", "routeA")
 			next(c)
 		}
 	})
-	routeB := MiddlewareFunc(func(next handlerFunc) handlerFunc {
+	routeB := MiddlewareFunc(func(next HandlerFunc) HandlerFunc {
 		return func(c *Context) {
 			c.Header.Append("X-MW", "routeB")
 			next(c)

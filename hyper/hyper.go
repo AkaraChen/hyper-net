@@ -2,22 +2,24 @@ package hyper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
-	"github.com/ory/graceful"
-	sdklog "go.opentelemetry.io/otel/sdk/log"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	semconv "go.opentelemetry.io/otel/semconv/v1.39.0"
+	"go.opentelemetry.io/otel/trace"
 )
-
-type handlerFunc func(*Context)
 
 func init() {
 	if err := checkGoVersion(runtime.Version()); err != nil {
@@ -66,10 +68,12 @@ func normalizeGroup(group string) string {
 }
 
 type Hyper struct {
-	Group       string
-	Mux         *http.ServeMux
-	middlewares []Middleware
-	handler     handlerFunc
+	Group         string
+	Mux           *http.ServeMux
+	middlewares   []Middleware
+	handler       HandlerFunc
+	httpHandler   http.Handler
+	mountPatterns map[string]struct{}
 
 	parent   *Hyper
 	children []*Hyper
@@ -80,16 +84,17 @@ type Hyper struct {
 	openAPISchemasPath string
 	classicRoutes      []classicRoute
 
-	loggerProvider *sdklog.LoggerProvider
-	otelLogger     *slog.Logger
-	prevSlog       *slog.Logger
-	shutdownOnce   sync.Once
+	telemetry    *Telemetry
+	otelLogger   *slog.Logger
+	prevSlog     *slog.Logger
+	shutdownOnce sync.Once
 }
 
 type HyperOption struct {
 	Group       string
 	Middlewares []Middleware
 	OpenAPI     *OpenAPIOption
+	OTel        *OTelOption
 }
 
 func New(opts HyperOption) *Hyper {
@@ -103,51 +108,139 @@ func New(opts HyperOption) *Hyper {
 		if c.Context != nil && c.Req != nil && c.Context != c.Req.Context() {
 			c.Req = c.Req.WithContext(c.Context)
 		}
-		h.Mux.ServeHTTP(c.Writer, c.Req)
+		req := c.Req
+		w := c.Writer
+		defer func() {
+			if req != nil && req.Pattern != "" {
+				if route := h.routeFromPattern(req.Pattern); route != "" {
+					setRouteOnResponseWriters(w, route)
+				}
+			}
+		}()
+		h.Mux.ServeHTTP(w, req)
 	}
 	h.handler = ApplyMiddlewares(dispatch, h.middlewares...)
 
 	h.initOpenAPI(opts.OpenAPI)
 	if h.Group == "" {
-		h.initOTelLogging(context.Background())
+		h.initOTel(context.Background(), opts.OTel, opts.OpenAPI)
 	}
 
 	return h
 }
 
+// Telemetry returns the root server's OpenTelemetry providers and logger, or nil when disabled.
+func (h *Hyper) Telemetry() *Telemetry {
+	if h == nil {
+		return nil
+	}
+	return h.root().telemetry
+}
+
+// Logger returns the server's *slog.Logger, falling back to slog.Default() when OTel is disabled.
+func (h *Hyper) Logger() *slog.Logger {
+	if h != nil {
+		if root := h.root(); root != nil && root.otelLogger != nil {
+			return root.otelLogger
+		}
+	}
+	return slog.Default()
+}
+
+func (h *Hyper) routeFromPattern(pattern string) string {
+	idx := strings.IndexByte(pattern, '/')
+	if idx < 0 {
+		return ""
+	}
+	pathPart := pattern[idx:]
+	if _, isMount := h.mountPatterns[pathPart]; isMount {
+		return ""
+	}
+	pathPart = strings.TrimSuffix(pathPart, "{$}")
+	if pathPart == "" {
+		pathPart = "/"
+	}
+	if h.parent != nil {
+		if prefix := h.parent.fullGroupPrefix(); prefix != "" {
+			return joinPath(prefix, pathPart)
+		}
+	}
+	return pathPart
+}
+
 func (h *Hyper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	rw := wrapResponseWriter(w)
+	if h.httpHandler != nil {
+		h.httpHandler.ServeHTTP(w, r)
+		return
+	}
+	h.serveCore(w, r)
+}
+
+func (h *Hyper) serveCore(w http.ResponseWriter, r *http.Request) {
+	rw, ownRW := acquireOrReuseResponseWriter(w)
+	if ownRW {
+		defer releaseResponseWriter(rw)
+	}
+
 	if h.handler == nil {
 		h.Mux.ServeHTTP(rw, r)
 		return
 	}
 
-	c := NewContext(rw, r)
-	defer func() {
-		if rec := recover(); rec != nil {
-			reqMethod := ""
-			reqPath := ""
-			reqHost := ""
-			if r != nil {
-				reqMethod = r.Method
-				reqHost = r.Host
-				if r.URL != nil {
-					reqPath = r.URL.Path
+	if ownRW && h.httpHandler != nil && r != nil {
+		defer func() {
+			if rw.route != "" {
+				r.Pattern = rw.route
+				attr := semconv.HTTPRoute(rw.route)
+				if span := trace.SpanFromContext(r.Context()); span.SpanContext().IsValid() {
+					span.SetName(r.Method + " " + rw.route)
+					span.SetAttributes(attr)
+				}
+				if labeler, ok := otelhttp.LabelerFromContext(r.Context()); ok {
+					labeler.Add(attr)
+				}
+			} else {
+				r.Pattern = ""
+			}
+		}()
+	}
+
+	var c *Context
+	if rw.ctx != nil {
+		c = rw.ctx
+		prevWriter := c.Writer
+		prevReq := c.Req
+		prevCtx := c.Context
+		c.syncWriter(rw)
+		c.syncRequest(r)
+		defer func() {
+			c.syncWriter(prevWriter)
+			if prevReq != nil {
+				c.syncRequest(prevReq)
+			}
+			c.Context = prevCtx
+		}()
+	} else {
+		c = acquireContext(rw, r)
+		rw.ctx = c
+		defer func() {
+			rw.ctx = nil
+			releaseContext(c)
+		}()
+	}
+
+	if !rw.recoverActive {
+		rw.recoverActive = true
+		defer func() {
+			rw.recoverActive = false
+			if rec := recover(); rec != nil {
+				logPanicRecovered(h.Logger(), contextOrBackground(c), rec, r)
+				if !rw.written {
+					http.Error(rw, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 				}
 			}
-			slog.ErrorContext(
-				contextOrBackground(c),
-				"panic recovered",
-				slog.Any("panic", rec),
-				slog.String("method", reqMethod),
-				slog.String("path", reqPath),
-				slog.String("host", reqHost),
-			)
-			if !rw.written {
-				http.Error(rw, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
-			}
-		}
-	}()
+		}()
+	}
 
 	h.handler(c)
 }
@@ -160,9 +253,14 @@ func (h *Hyper) Mount(sub *Hyper) {
 	h.children = append(h.children, sub)
 
 	pattern := fmt.Sprintf("%s%s/", h.Group, sub.Group)
-	var target http.Handler = sub
+	if h.mountPatterns == nil {
+		h.mountPatterns = make(map[string]struct{})
+	}
+	h.mountPatterns[pattern] = struct{}{}
+
+	var target http.Handler = http.HandlerFunc(sub.serveCore)
 	if h.Group != "" {
-		target = http.StripPrefix(h.Group, sub)
+		target = http.StripPrefix(h.Group, target)
 	}
 	for _, method := range methods {
 		h.Mux.Handle(fmt.Sprintf("%s %s", method, pattern), target)
@@ -174,34 +272,61 @@ func (h *Hyper) Mount(sub *Hyper) {
 func (h *Hyper) Shutdown(ctx context.Context) error {
 	var shutdownErr error
 	h.shutdownOnce.Do(func() {
-		shutdownErr = h.shutdownOTelLogging(ctx)
+		shutdownErr = h.shutdownOTel(ctx)
 	})
 	return shutdownErr
 }
 
-func (h *Hyper) Start(addr string) {
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := h.Shutdown(ctx); err != nil {
-			slog.Error("main: Failed to shutdown telemetry", slog.Any("error", err))
+// StartContext starts the HTTP server on addr and blocks until ctx is canceled
+// or SIGINT/SIGTERM is received, then gracefully shuts down the server and telemetry.
+func (h *Hyper) StartContext(ctx context.Context, addr string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
 		}
+		errCh <- nil
 	}()
 
-	server := graceful.WithDefaults(&http.Server{
-		Addr:    addr,
-		Handler: h,
-	})
-	if err := graceful.Graceful(server.ListenAndServe, func(ctx context.Context) error {
-		if err := server.Shutdown(ctx); err != nil {
-			return err
-		}
-		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return h.Shutdown(flushCtx)
-	}); err != nil {
-		slog.Error("main: Failed to gracefully shutdown", slog.Any("error", err))
+	var serveErr error
+	var shutdownErr error
+	select {
+	case serveErr = <-errCh:
+	case <-sigCtx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownErr = server.Shutdown(shutdownCtx)
+		cancel()
+		serveErr = <-errCh
+	}
+
+	flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	otelErr := h.Shutdown(flushCtx)
+	cancel()
+
+	return errors.Join(serveErr, shutdownErr, otelErr)
+}
+
+// Start runs StartContext(context.Background(), addr) and exits with status 1 on error.
+func (h *Hyper) Start(addr string) {
+	if err := h.StartContext(context.Background(), addr); err != nil {
+		h.Logger().Error("main: Failed to gracefully shutdown", slog.Any("error", err))
 		os.Exit(1)
 	}
-	slog.Info("main: Server was shutdown gracefully")
+	h.Logger().Info("main: Server was shutdown gracefully")
 }

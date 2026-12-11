@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 
-	"github.com/akarachen/hyper-net/hyper"
+	"github.com/AkaraChen/hyper-net/hyper"
 )
 
 type greetInput struct {
@@ -36,8 +36,8 @@ func main() {
 	//   GET /docs         - Interactive API documentation UI
 	//   GET /openapi.json - OpenAPI 3.1 JSON specification
 	//
-	// Set OTEL_EXPORTER_OTLP_ENDPOINT (and optionally OTEL_SERVICE_NAME)
-	// to export slog logs automatically via OpenTelemetry.
+	// Set OTEL_EXPORTER_OTLP_ENDPOINT (or configure HyperOption.OTel)
+	// to export traces, metrics, and slog logs automatically via OTLP/HTTP.
 	server := hyper.New(hyper.HyperOption{
 		Middlewares: []hyper.Middleware{
 			hyper.Logger{},
@@ -61,6 +61,7 @@ func main() {
 		func(c *hyper.Context) {
 			c.JSON(map[string]interface{}{
 				"status": "ok",
+				"env":    hyper.EnvironmentFromContext(c),
 			})
 		},
 	)
