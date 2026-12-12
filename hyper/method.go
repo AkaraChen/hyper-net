@@ -7,16 +7,38 @@ import (
 )
 
 func (h *Hyper) handleMethod(method, path string, handler HandlerFunc, middlewares ...Middleware) {
-	fullPath := joinPath(h.Group, path)
-	pattern := fmt.Sprintf("%s %s", method, fullPath)
-
 	// Copy and pre-assemble route-level middlewares at registration time to prevent
 	// slice aliasing data races and per-request chain allocations.
 	routeMiddlewares := append([]Middleware(nil), middlewares...)
 	finalHandler := ApplyMiddlewares(handler, routeMiddlewares...)
 
-	h.Mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-		if rw := findResponseWriter(w); rw != nil && rw.ctx != nil && rw.recoverActive {
+	fullPath := joinPath(h.Group, path)
+	h.registerMuxRoute(method, fullPath, finalHandler)
+
+	route := classicRoute{
+		method:       method,
+		path:         path,
+		finalHandler: finalHandler,
+	}
+	h.recordClassicRoute(route)
+	h.propagateRouteToAncestors(route)
+}
+
+type hyperMuxHandler func(http.ResponseWriter, *http.Request)
+
+func (f hyperMuxHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f(w, r)
+}
+
+func (h *Hyper) registerMuxRoute(method, fullPath string, finalHandler HandlerFunc) {
+	pattern := fmt.Sprintf("%s %s", method, fullPath)
+
+	h.Mux.Handle(pattern, hyperMuxHandler(func(w http.ResponseWriter, r *http.Request) {
+		rw, ok := w.(*responseWriter)
+		if !ok {
+			rw = findResponseWriter(w)
+		}
+		if rw != nil && rw.ctx != nil && rw.recoverActive {
 			c := rw.ctx
 			if c.Writer == w && c.Req == r {
 				finalHandler(c)
@@ -38,19 +60,20 @@ func (h *Hyper) handleMethod(method, path string, handler HandlerFunc, middlewar
 			return
 		}
 
-		rw, ownRW := acquireOrReuseResponseWriter(w)
-		if ownRW {
-			defer releaseResponseWriter(rw)
+		ownRW := false
+		if rw == nil {
+			rw = acquireResponseWriter(w)
+			ownRW = true
 		}
-		c := acquireContext(rw, r)
+		c := &rw.inlineCtx
+		c.reset(rw, r)
 		rw.ctx = c
-		defer func() {
-			rw.ctx = nil
-			releaseContext(c)
-		}()
-		if !rw.recoverActive {
+		needRecover := !rw.recoverActive
+		if needRecover {
 			rw.recoverActive = true
-			defer func() {
+		}
+		defer func() {
+			if needRecover {
 				rw.recoverActive = false
 				if rec := recover(); rec != nil {
 					logPanicRecovered(h.Logger(), contextOrBackground(c), rec, r)
@@ -58,12 +81,66 @@ func (h *Hyper) handleMethod(method, path string, handler HandlerFunc, middlewar
 						http.Error(rw, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 					}
 				}
-			}()
-		}
+			}
+			rw.ctx = nil
+			c.clear()
+			if ownRW {
+				releaseResponseWriter(rw)
+			}
+		}()
 		finalHandler(c)
-	})
+	}))
+}
 
-	h.recordClassicRoute(method, path)
+func (h *Hyper) propagateRouteToAncestors(route classicRoute) {
+	if h.parent == nil {
+		return
+	}
+	relPath := joinPath(h.Group, route.path)
+	wrapped := ApplyMiddlewares(route.finalHandler, h.middlewares...)
+
+	for ancestor := h.parent; ancestor != nil; ancestor = ancestor.parent {
+		flatPath := joinPath(ancestor.Group, relPath)
+		if !strings.HasSuffix(flatPath, "/") {
+			ancestor.registerMuxRoute(route.method, flatPath, wrapped)
+		}
+		relPath = flatPath
+		wrapped = ApplyMiddlewares(wrapped, ancestor.middlewares...)
+	}
+}
+
+func (h *Hyper) flattenSubtreeRoutes(sub *Hyper) {
+	if sub == nil {
+		return
+	}
+	h.flattenNodeRoutes(sub, "", nil)
+}
+
+func (h *Hyper) flattenNodeRoutes(node *Hyper, prefixBelowH string, mwsBelowH []Middleware) {
+	nodePrefix := prefixBelowH
+	if node.Group != "" {
+		nodePrefix = joinPath(prefixBelowH, node.Group)
+	}
+	nodeMws := make([]Middleware, 0, len(mwsBelowH)+len(node.middlewares))
+	nodeMws = append(nodeMws, mwsBelowH...)
+	nodeMws = append(nodeMws, node.middlewares...)
+
+	for _, route := range node.classicRoutes {
+		relPath := joinPath(nodePrefix, route.path)
+		wrapped := ApplyMiddlewares(route.finalHandler, nodeMws...)
+		for ancestor := h; ancestor != nil; ancestor = ancestor.parent {
+			flatPath := joinPath(ancestor.Group, relPath)
+			if !strings.HasSuffix(flatPath, "/") {
+				ancestor.registerMuxRoute(route.method, flatPath, wrapped)
+			}
+			relPath = flatPath
+			wrapped = ApplyMiddlewares(wrapped, ancestor.middlewares...)
+		}
+	}
+
+	for _, child := range node.children {
+		h.flattenNodeRoutes(child, nodePrefix, nodeMws)
+	}
 }
 
 func joinPath(prefix, routePath string) string {

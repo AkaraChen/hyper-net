@@ -12,11 +12,16 @@ type responseWriter struct {
 	ctx           *Context
 	route         string
 	recoverActive bool
+	trackRoute    bool
+	inlineCtx     Context
 }
 
 var responseWriterPool = sync.Pool{
 	New: func() any {
-		return &responseWriter{}
+		rw := &responseWriter{}
+		rw.inlineCtx.Header = &rw.inlineCtx.header
+		rw.inlineCtx.Body = &rw.inlineCtx.body
+		return rw
 	},
 }
 
@@ -28,6 +33,7 @@ func acquireResponseWriter(w http.ResponseWriter) *responseWriter {
 	rw.ctx = nil
 	rw.route = ""
 	rw.recoverActive = false
+	rw.trackRoute = false
 	return rw
 }
 
@@ -41,6 +47,7 @@ func releaseResponseWriter(rw *responseWriter) {
 	rw.ctx = nil
 	rw.route = ""
 	rw.recoverActive = false
+	rw.trackRoute = false
 	responseWriterPool.Put(rw)
 }
 

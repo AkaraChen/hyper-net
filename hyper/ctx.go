@@ -9,6 +9,19 @@ import (
 	"sync"
 )
 
+type envContext struct {
+	context.Context
+	env    string
+	envVal any
+}
+
+func (e *envContext) Value(key any) any {
+	if key == environmentContextKey {
+		return e.envVal
+	}
+	return e.Context.Value(key)
+}
+
 // Context holds per-request state passed through Hyper middlewares and handlers.
 type Context struct {
 	context.Context
@@ -20,6 +33,8 @@ type Context struct {
 
 	header        Header
 	body          Body
+	envCtx        envContext
+	envActive     bool
 	queryParsed   bool
 	query         url.Values
 	cookiesParsed bool
@@ -45,6 +60,11 @@ func releaseContext(c *Context) {
 	if c == nil {
 		return
 	}
+	c.clear()
+	contextPool.Put(c)
+}
+
+func (c *Context) clear() {
 	c.Context = nil
 	c.Writer = nil
 	c.Req = nil
@@ -53,11 +73,12 @@ func releaseContext(c *Context) {
 	c.body = Body{}
 	c.Header = &c.header
 	c.Body = &c.body
+	c.envCtx = envContext{}
+	c.envActive = false
 	c.queryParsed = false
 	c.query = nil
 	c.cookiesParsed = false
 	c.cookies = nil
-	contextPool.Put(c)
 }
 
 // NewContext creates a standalone Context for the given ResponseWriter and Request.
@@ -78,6 +99,8 @@ func (c *Context) reset(w http.ResponseWriter, r *http.Request) {
 	c.body.res = w
 	c.Header = &c.header
 	c.Body = &c.body
+	c.envCtx = envContext{}
+	c.envActive = false
 	c.queryParsed = false
 	c.query = nil
 	c.cookiesParsed = false

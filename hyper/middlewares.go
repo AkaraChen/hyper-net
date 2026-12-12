@@ -38,6 +38,7 @@ func (l Logger) Handler(handler HandlerFunc) HandlerFunc {
 			ownRW = true
 			c.syncWriter(rw)
 		}
+		rw.trackRoute = true
 
 		initialCtx := contextOrBackground(c)
 		reqMethod := ""
@@ -116,10 +117,19 @@ type EnvironmentContext struct{}
 
 // NewEnvironmentContextMiddleware stores env in the request context under a private typed key.
 func NewEnvironmentContextMiddleware(env string) MiddlewareFunc {
+	var envVal any = env
 	return func(handler HandlerFunc) HandlerFunc {
 		return func(c *Context) {
 			base := contextOrBackground(c)
-			c.Context = context.WithValue(base, environmentContextKey, env)
+			if c != nil && !c.envActive {
+				c.envCtx.Context = base
+				c.envCtx.env = env
+				c.envCtx.envVal = envVal
+				c.envActive = true
+				c.Context = &c.envCtx
+			} else if c != nil {
+				c.Context = context.WithValue(base, environmentContextKey, envVal)
+			}
 			handler(c)
 		}
 	}
@@ -129,6 +139,9 @@ func NewEnvironmentContextMiddleware(env string) MiddlewareFunc {
 func EnvironmentFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""
+	}
+	if c, ok := ctx.(*Context); ok && c.envActive && c.Context == &c.envCtx {
+		return c.envCtx.env
 	}
 	env, _ := ctx.Value(environmentContextKey).(string)
 	return env

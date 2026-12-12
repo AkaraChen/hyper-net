@@ -19,8 +19,9 @@ type OpenAPIOption struct {
 }
 
 type classicRoute struct {
-	method string
-	path   string
+	method       string
+	path         string
+	finalHandler HandlerFunc
 }
 
 var pathParamRegexp = regexp.MustCompile(`\{([^}]+)\}`)
@@ -125,16 +126,13 @@ func (h *Hyper) fullGroupPrefix() string {
 	return b.String()
 }
 
-func (h *Hyper) recordClassicRoute(method, path string) {
-	h.classicRoutes = append(h.classicRoutes, classicRoute{
-		method: method,
-		path:   path,
-	})
+func (h *Hyper) recordClassicRoute(route classicRoute) {
+	h.classicRoutes = append(h.classicRoutes, route)
 	root := h.root()
 	if root == nil || root.api == nil {
 		return
 	}
-	addClassicOperation(root, method, joinPath(h.fullGroupPrefix(), path))
+	addClassicOperation(root, route.method, joinPath(h.fullGroupPrefix(), route.path))
 }
 
 func (h *Hyper) syncMountedOpenAPI(sub *Hyper) {
