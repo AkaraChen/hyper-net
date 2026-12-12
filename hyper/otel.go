@@ -67,6 +67,9 @@ type Telemetry struct {
 	LoggerProvider *sdklog.LoggerProvider
 	Logger         *slog.Logger
 	Exporting      bool
+
+	serviceName    string
+	serviceVersion string
 }
 
 var (
@@ -438,6 +441,8 @@ func (h *Hyper) initOTel(ctx context.Context, opt *OTelOption, openAPIOpt *OpenA
 		LoggerProvider: lp,
 		Logger:         logger,
 		Exporting:      exporting,
+		serviceName:    serviceName,
+		serviceVersion: serviceVersion,
 	}
 	h.otelLogger = logger
 	h.prevSlog = prev
